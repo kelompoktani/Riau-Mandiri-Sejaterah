@@ -989,20 +989,29 @@
 
             for (let i = 0; i < dbMembers.length; i++) {
                 const m = dbMembers[i];
-                if (i > 0 && i % 5 === 0) {
+                if (i === 0 || (i + 1) % 5 === 0 || i === dbMembers.length - 1) {
                     toast(`Memproses kartu ${i + 1} dari ${dbMembers.length}...`);
                 }
+
                 const canvas = await generateCardCanvasElement(m, bgSrc);
-                const dataUrl = canvas.toDataURL("image/png");
-                const base64Data = dataUrl.replace(/^data:image\/(png|jpg);base64,/, "");
-                folder.file(`IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`, base64Data, { base64: true });
+                const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+                const base64Data = dataUrl.replace(/^data:image\/jpeg;base64,/, "");
+                const safeName = toUpperName(m.name).replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
+                folder.file(`IDCard_CR80_${safeName || m.no_anggota}.jpg`, base64Data, { base64: true });
+
+                await new Promise(r => setTimeout(r, 20));
             }
 
+            toast('Menyusun file ZIP...');
             const content = await zip.generateAsync({ type: "blob", compression: "STORE" });
             const a = document.createElement("a");
-            a.href = URL.createObjectURL(content);
-            a.download = `ID_Cards_CR80_RMS_Massal.zip`;
+            const blobUrl = URL.createObjectURL(content);
+            a.href = blobUrl;
+            a.download = "ID_Cards_CR80_RMS_Massal.zip";
+            document.body.appendChild(a);
             a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
             toast('ZIP Massal CR80 berhasil diunduh!');
         }
 
