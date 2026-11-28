@@ -173,7 +173,7 @@
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
                                 <label class="form-label">Nama Lengkap (Sesuai KTP)</label>
-                                <input type="text" id="add-name" required placeholder="Nama lengkap" class="form-input">
+                                <input type="text" id="add-name" required oninput="this.value = this.value.toUpperCase()" placeholder="NAMA LENGKAP" class="form-input uppercase">
                             </div>
                             <div>
                                 <label class="form-label">NIK (16 Digit - Rahasia)</label>
@@ -417,8 +417,11 @@
         let dbMembers = [];
         let dbFinance = [];
         let currentUser = JSON.parse(localStorage.getItem('rms_current_user')) || null;
+        let isCleaningDuplicates = false;
 
         const esc = str => str ? String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;') : '';
+        const normName = str => String(str || '').trim().replace(/\s+/g, ' ').toLowerCase();
+        const toUpperName = str => String(str || '').trim().replace(/\s+/g, ' ').toUpperCase();
         const fmtRp = n => 'Rp ' + (Number(n) || 0).toLocaleString('id-ID');
         const safeLink = u => /^https:\/\//i.test(u) ? u : '#';
 
@@ -436,6 +439,65 @@
             }, 2800);
         }
 
+        async function cleanupDuplicateMembers(membersList) {
+            if (!Array.isArray(membersList) || membersList.length < 2 || isCleaningDuplicates) {
+                return false;
+            }
+            isCleaningDuplicates = true;
+            try {
+                const { data: privRows, error: privErr } = await supabaseClient
+                    .from('members_private')
+                    .select('member_id, nik');
+
+                const nikByMemberId = new Map();
+                if (!privErr && Array.isArray(privRows)) {
+                    for (const row of privRows) {
+                        const cleanNik = String(row.nik || '').trim();
+                        if (row.member_id && cleanNik) {
+                            nikByMemberId.set(row.member_id, cleanNik);
+                        }
+                    }
+                }
+
+                const seenNames = new Set();
+                const seenNiks = new Set();
+                const duplicateIds = [];
+
+                for (const m of membersList) {
+                    const cleanNameKey = normName(m.name);
+                    const cleanNik = nikByMemberId.get(m.id);
+
+                    const isDupName = cleanNameKey && seenNames.has(cleanNameKey);
+                    const isDupNik = cleanNik && seenNiks.has(cleanNik);
+
+                    if (isDupName || isDupNik) {
+                        duplicateIds.push(m.id);
+                    } else {
+                        if (cleanNameKey) seenNames.add(cleanNameKey);
+                        if (cleanNik) seenNiks.add(cleanNik);
+                    }
+                }
+
+                if (duplicateIds.length === 0) return false;
+
+                for (const dupId of duplicateIds) {
+                    await supabaseClient.from('members_private').delete().eq('member_id', dupId);
+                    const { error: delErr } = await supabaseClient.from('members_public').delete().eq('id', dupId);
+                    if (delErr) {
+                        console.warn('Gagal menghapus duplikat anggota:', dupId, delErr.message);
+                    }
+                }
+
+                toast(`${duplicateIds.length} data anggota dobel dibersihkan otomatis`, 'warn');
+                return true;
+            } catch (err) {
+                console.warn('Auto cleanup error:', err);
+                return false;
+            } finally {
+                isCleaningDuplicates = false;
+            }
+        }
+
         async function syncCloudData() {
             updateSyncBadge('Menyinkronkan…', false);
             try {
@@ -445,6 +507,19 @@
                     .order('created_at', { ascending: true });
                 if (errM) throw errM;
                 dbMembers = members || [];
+
+                if (currentUser && currentUser.role === 'admin') {
+                    const removed = await cleanupDuplicateMembers(dbMembers);
+                    if (removed) {
+                        const { data: refreshedMembers, error: errRef } = await supabaseClient
+                            .from('members_public')
+                            .select('*')
+                            .order('created_at', { ascending: true });
+                        if (!errRef && refreshedMembers) {
+                            dbMembers = refreshedMembers;
+                        }
+                    }
+                }
 
                 const { data: finance, error: errF } = await supabaseClient
                     .from('transactions')
@@ -484,6 +559,7 @@
 
                 currentUser = { role: 'admin', email: data.user.email, name: data.user.email.split('@')[0] };
                 localStorage.setItem('rms_current_user', JSON.stringify(currentUser));
+                await syncCloudData();
                 renderApp();
                 toast('Berhasil masuk sebagai Pengurus');
             } catch (err) {
@@ -631,14 +707,45 @@
             }
         }
 
+        async function checkDuplicateMember(name, nik) {
+            const cleanName = normName(name);
+            const cleanNik = String(nik || '').trim();
+
+            const dupName = dbMembers.find(m => normName(m.name) === cleanName);
+            const { data: privMatches, error: errPriv } = await supabaseClient
+                .from('members_private')
+                .select('member_id, nik')
+                .eq('nik', cleanNik);
+
+            if (errPriv) throw errPriv;
+
+            const dupNik = Array.isArray(privMatches) && privMatches.length > 0;
+
+            if (dupName && dupNik) {
+                return `Anggota dengan nama "${toUpperName(name)}" dan NIK tersebut sudah terdaftar.`;
+            }
+            if (dupNik) {
+                const owner = dbMembers.find(m => m.id === privMatches[0].member_id);
+                return owner
+                    ? `NIK tersebut sudah terdaftar atas nama "${toUpperName(owner.name)}" (${owner.no_anggota}).`
+                    : 'NIK tersebut sudah terdaftar sebagai anggota.';
+            }
+            if (dupName) {
+                return `Anggota dengan nama "${toUpperName(dupName.name)}" (${dupName.no_anggota}) sudah terdaftar.`;
+            }
+            return null;
+        }
+
         async function handleAddMember(e) {
             e.preventDefault();
             const editId = document.getElementById('edit-member-id').value;
-            const name = document.getElementById('add-name').value.trim();
+            const name = toUpperName(document.getElementById('add-name').value);
             const nik = document.getElementById('add-nik').value.trim();
             const role = document.getElementById('add-role').value;
             const phone = document.getElementById('add-phone').value.trim();
             const loper = document.getElementById('add-loper-location').value.trim() || '-';
+
+            document.getElementById('add-name').value = name;
 
             if (!/^\d{16}$/.test(nik)) { toast('NIK harus 16 digit angka', 'error'); return; }
 
@@ -650,6 +757,12 @@
                     if (err2) throw err2;
                     toast('Data anggota diperbarui');
                 } else {
+                    const duplicateMsg = await checkDuplicateMember(name, nik);
+                    if (duplicateMsg) {
+                        toast(duplicateMsg, 'warn');
+                        return;
+                    }
+
                     const randomDigits = Math.floor(100000 + Math.random() * 900000);
                     const no_anggota = `RMS-${randomDigits}`;
                     const { data: newPub, error: err1 } = await supabaseClient.from('members_public').insert([{ no_anggota, name, role, loper }]).select().single();
@@ -675,7 +788,7 @@
                 if (error) throw error;
 
                 document.getElementById('edit-member-id').value = mPub.id;
-                document.getElementById('add-name').value = mPub.name;
+                document.getElementById('add-name').value = toUpperName(mPub.name);
                 document.getElementById('add-role').value = mPub.role;
                 document.getElementById('add-loper-location').value = mPub.loper;
                 document.getElementById('add-nik').value = mPriv.nik;
@@ -752,44 +865,45 @@
             }
         }
 
-        // --- RENDER ID CARD DENGAN UKURAN QR CODE PRESISI 270x270 PX ---
+        // --- RENDER ID CARD DENGAN NAMA OTOMATIS TURUN BARIS & QR 270x270 PX ---
         function generateCardCanvasElement(m) {
             return new Promise(resolve => {
                 const hiddenArea = document.getElementById('export-card-hidden-area');
                 const qrUrl = PUBLIC_URL + "?no_anggota=" + encodeURIComponent(m.no_anggota);
+                const upperMemberName = toUpperName(m.name);
 
                 hiddenArea.innerHTML = `
                     <div id="temp-card" style="width:1012px; height:638px; background-image: url('./card-template.png'); background-size: cover; background-position: center; font-family:'Plus Jakarta Sans', sans-serif; position:relative; overflow:hidden; box-sizing:border-box;">
                         
                         <!-- Kolom Label Kiri -->
-                        <div style="position:absolute; top:200px; left:52px; display:flex; flex-direction:column; gap:20px; width:210px;">
-                            <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Nama Anggota</span></div>
+                        <div style="position:absolute; top:200px; left:52px; display:flex; flex-direction:column; gap:18px; width:210px;">
+                            <div style="min-height:42px; display:flex; align-items:flex-start; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">Nama Anggota</span></div>
                             <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Jabatan</span></div>
                             <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Nomor Anggota</span></div>
                             <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Wilayah</span></div>
                         </div>
 
                         <!-- Kolom Titik Dua (:) -->
-                        <div style="position:absolute; top:200px; left:272px; display:flex; flex-direction:column; gap:20px; width:25px; text-align:center;">
-                            <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
+                        <div style="position:absolute; top:200px; left:272px; display:flex; flex-direction:column; gap:18px; width:25px; text-align:center;">
+                            <div style="min-height:42px; display:flex; align-items:flex-start; justify-content:center; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">:</span></div>
                             <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
                             <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
                             <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
                         </div>
 
-                        <!-- Kolom Nilai / Data Anggota -->
-                        <div style="position:absolute; top:200px; left:305px; right:350px; display:flex; flex-direction:column; gap:20px;">
-                            <div style="height:42px; display:flex; align-items:center;">
-                                <strong style="font-size:26px; color:#111827; font-weight:800; line-height:1.2; white-space:nowrap; overflow:visible;">${esc(m.name)}</strong>
+                        <!-- Kolom Nilai / Data Anggota (Otomatis turun baris jika mendekati area QR) -->
+                        <div style="position:absolute; top:200px; left:305px; width:345px; max-width:345px; display:flex; flex-direction:column; gap:14px; box-sizing:border-box;">
+                            <div style="min-height:46px; display:flex; align-items:flex-start;">
+                                <strong style="font-size:24px; color:#111827; font-weight:800; line-height:1.22; white-space:normal; word-break:break-word; overflow-wrap:anywhere;">${esc(upperMemberName)}</strong>
                             </div>
                             <div style="height:42px; display:flex; align-items:center;">
-                                <span style="font-size:22px; font-weight:700; color:#111827; line-height:1.2;">${esc(m.role)}</span>
+                                <span style="font-size:22px; font-weight:700; color:#111827; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.role)}</span>
                             </div>
-                            <div style="height:42px; display:flex; align-items:center;">
+                            <div style="height:44px; display:flex; align-items:center;">
                                 <span style="font-family:monospace; font-size:23px; color:#FDE68A; background:#1E5E3A; padding:5px 22px; border-radius:8px; font-weight:bold; letter-spacing:1px; border:2px solid #D4AF37; line-height:1.2; display:inline-block;">${esc(m.no_anggota)}</span>
                             </div>
                             <div style="height:42px; display:flex; align-items:center;">
-                                <strong style="font-size:22px; color:#111827; font-weight:700; line-height:1.2;">${esc(m.loper || '-')}</strong>
+                                <strong style="font-size:22px; color:#111827; font-weight:700; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.loper || '-')}</strong>
                             </div>
                         </div>
 
@@ -816,7 +930,7 @@
             toast('Mengunduh ID Card CR80...');
             generateCardCanvasElement(m).then(canvas => {
                 const link = document.createElement('a');
-                link.download = `IDCard_CR80_${m.name.replace(/\s+/g,'_')}.png`;
+                link.download = `IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`;
                 link.href = canvas.toDataURL('image/png');
                 link.click();
                 toast('Selesai diunduh!');
@@ -841,7 +955,7 @@
                 const canvas = await generateCardCanvasElement(m);
                 const dataUrl = canvas.toDataURL("image/png");
                 const base64Data = dataUrl.replace(/^data:image\/(png|jpg);base64,/, "");
-                folder.file(`IDCard_CR80_${m.name.replace(/\s+/g,'_')}.png`, base64Data, { base64: true });
+                folder.file(`IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`, base64Data, { base64: true });
             }
 
             zip.generateAsync({ type: "blob" }).then(content => {
@@ -897,7 +1011,7 @@
             const select = document.getElementById('select-single-member-ecard');
             if (!select) return;
             select.innerHTML = '<option value="">-- Pilih Anggota --</option>' + 
-                dbMembers.map(m => `<option value="${m.id}">${esc(m.name)} (${esc(m.no_anggota)})</option>`).join('');
+                dbMembers.map(m => `<option value="${m.id}">${esc(toUpperName(m.name))} (${esc(m.no_anggota)})</option>`).join('');
         }
 
         function renderMembersList() {
@@ -918,14 +1032,14 @@
                 <div class="flex items-center justify-between p-3 bg-amber-50/30 border border-amber-100/80 rounded-2xl gap-2">
                     <div class="min-w-0">
                         <h4 class="font-extrabold text-xs text-slate-800 truncate">
-                            ${esc(m.name)}
+                            ${esc(toUpperName(m.name))}
                             <span class="text-[10px] bg-amber-100 text-amber-900 border border-amber-200 px-2 py-0.5 rounded-md ml-1 font-bold font-mono">${esc(m.no_anggota)}</span>
                         </h4>
                         <p class="text-[11px] text-slate-500 font-medium truncate">${esc(m.role)} · Wilayah: ${esc(m.loper)}</p>
                     </div>
                     <div class="flex items-center space-x-1 shrink-0">
                         <button onclick="downloadSingleECard('${m.id}')" class="text-rms-green text-xs px-2.5 py-1.5 font-bold bg-emerald-50 hover:bg-emerald-100 rounded-lg transition border border-emerald-200"><i class="fa-solid fa-id-card"></i></button>
-                        <button onclick="editMember('${m.id}')" class="text-amber-700 text-xs px-2 py-1.5 font-bold hover:bg-amber-100 rounded-lg transition"><i class="fa-solid fa-pen"></i></button>
+                        <button onclick="editMember('${m.id}')" class="text-amber-700 text-xs px-2.5 py-1.5 font-bold hover:bg-amber-100 rounded-lg transition"><i class="fa-solid fa-pen"></i></button>
                         <button onclick="deleteMember('${m.id}')" class="text-rose-500 text-xs px-2.5 py-1.5 font-bold hover:bg-rose-50 rounded-lg"><i class="fa-solid fa-trash"></i></button>
                     </div>
                 </div>
@@ -985,7 +1099,7 @@
 
         function renderMemberCard() {
             const userNo = currentUser.no_anggota || currentUser.id;
-            document.getElementById('member-card-name').innerText = currentUser.name || '-';
+            document.getElementById('member-card-name').innerText = toUpperName(currentUser.name) || '-';
             document.getElementById('member-card-role').innerText = currentUser.role || '-';
             document.getElementById('member-card-no').innerText = userNo;
             document.getElementById('member-card-loper').innerText = currentUser.loper || '-';
@@ -1005,7 +1119,7 @@
             doc.autoTable({
                 startY: 20,
                 head: [['#', 'No. Anggota', 'Nama Anggota', 'Jabatan', 'Wilayah']],
-                body: dbMembers.map((m, i) => [i + 1, m.no_anggota, m.name, m.role, m.loper])
+                body: dbMembers.map((m, i) => [i + 1, m.no_anggota, toUpperName(m.name), m.role, m.loper])
             });
             doc.save('Laporan_Anggota_RMS.pdf');
         }
@@ -1049,7 +1163,7 @@
                     currentUser = { role: 'member', ...found };
                     localStorage.setItem('rms_current_user', JSON.stringify(currentUser));
                     renderApp();
-                    toast(`Login otomatis berhasil: ${found.name}`);
+                    toast(`Login otomatis berhasil: ${toUpperName(found.name)}`);
                     window.history.replaceState({}, document.title, window.location.pathname);
                 }
             }
