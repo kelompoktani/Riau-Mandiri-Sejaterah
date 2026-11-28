@@ -418,6 +418,8 @@
         let dbFinance = [];
         let currentUser = JSON.parse(localStorage.getItem('rms_current_user')) || null;
         let isCleaningDuplicates = false;
+        let cachedOcrWorker = null;
+        let cachedCardTemplateSrc = null;
 
         const esc = str => str ? String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;') : '';
         const normName = str => String(str || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -437,6 +439,35 @@
                 t.style.opacity = '0'; t.style.transform = 'translateY(20px)';
                 setTimeout(() => t.remove(), 300);
             }, 2800);
+        }
+
+        async function getOcrWorker() {
+            if (!cachedOcrWorker) {
+                cachedOcrWorker = await Tesseract.createWorker('ind');
+            }
+            return cachedOcrWorker;
+        }
+
+        async function getCardTemplateSrc() {
+            if (cachedCardTemplateSrc) return cachedCardTemplateSrc;
+            return new Promise(resolve => {
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                img.onload = () => {
+                    const c = document.createElement('canvas');
+                    c.width = 1012;
+                    c.height = 638;
+                    const ctx = c.getContext('2d');
+                    ctx.drawImage(img, 0, 0, 1012, 638);
+                    cachedCardTemplateSrc = c.toDataURL('image/png');
+                    resolve(cachedCardTemplateSrc);
+                };
+                img.onerror = () => {
+                    cachedCardTemplateSrc = './card-template.png';
+                    resolve(cachedCardTemplateSrc);
+                };
+                img.src = './card-template.png';
+            });
         }
 
         async function cleanupDuplicateMembers(membersList) {
@@ -593,33 +624,37 @@
             toast('Anda telah keluar');
         }
 
-        // ---------- Helper gambar OCR ----------
         function fileToCanvas(file) {
             return new Promise((resolve, reject) => {
+                const url = URL.createObjectURL(file);
                 const img = new Image();
                 img.onload = () => {
-                    const W = 1600, scale = W / img.width;
+                    URL.revokeObjectURL(url);
+                    const W = 1100, scale = Math.min(1, W / img.width);
                     const c = document.createElement('canvas');
-                    c.width = W; c.height = Math.round(img.height * scale);
+                    c.width = Math.round(img.width * scale);
+                    c.height = Math.round(img.height * scale);
                     const ctx = c.getContext('2d');
                     ctx.drawImage(img, 0, 0, c.width, c.height);
                     resolve(c);
                 };
-                img.onerror = reject;
-                img.src = URL.createObjectURL(file);
+                img.onerror = err => {
+                    URL.revokeObjectURL(url);
+                    reject(err);
+                };
+                img.src = url;
             });
         }
 
         function cropAndClean(src, x, y, w, h) {
             x = Math.max(0, x); y = Math.max(0, y);
             w = Math.min(src.width - x, w); h = Math.min(src.height - y, h);
-            const scale = 2;
+            const scale = 1.5;
             const c = document.createElement('canvas');
-            c.width = w * scale; c.height = h * scale;
+            c.width = Math.round(w * scale); c.height = Math.round(h * scale);
             const ctx = c.getContext('2d');
             ctx.drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
 
-            // grayscale + kontras + threshold ringan
             const d = ctx.getImageData(0, 0, c.width, c.height);
             const px = d.data;
             for (let i = 0; i < px.length; i += 4) {
@@ -637,51 +672,39 @@
             .replace(/B/g, '8').replace(/S/g, '5').replace(/Z/g, '2')
             .replace(/\D/g, '');
 
-        // ---------- Scan KTP: hanya NIK & Nama ----------
         async function scanKTPImage(e) {
             const file = e.target.files[0];
             if (!file) return;
             const status = document.getElementById('ocr-status');
             status.classList.remove('hidden');
-            let worker;
 
             try {
                 const full = await fileToCanvas(file);
-                worker = await Tesseract.createWorker('ind');
+                const worker = await getOcrWorker();
 
-                // PASS 1: cari posisi label "NIK" dan "Nama"
-                const p1 = await worker.recognize(cropAndClean(full, 0, 0, full.width, full.height));
-                const words = p1.data.words || [];
-                const S = 2; // skala crop
-                const findLabel = re => words.find(w => re.test(w.text.replace(/[^a-zA-Z0-9]/g, '')));
-                const nikLbl = findLabel(/^n[il1]k$/i);
-                const namaLbl = findLabel(/^nama$/i);
-
-                const strip = (lbl, fbY0, fbY1) => {
-                    if (lbl) {
-                        const b = lbl.bbox, h = (b.y1 - b.y0) / S;
-                        return [Math.round(b.x1 / S + 10), Math.round(b.y0 / S - h * 0.4),
-                                full.width - Math.round(b.x1 / S + 10), Math.round(h * 1.8)];
-                    }
-                    return [Math.round(full.width * 0.25), Math.round(full.height * fbY0),
-                            Math.round(full.width * 0.70), Math.round(full.height * (fbY1 - fbY0))];
-                };
-
-                // PASS 2a: NIK (hanya angka)
                 await worker.setParameters({
                     tessedit_char_whitelist: '0123456789',
                     tessedit_pageseg_mode: '7'
                 });
-                const nikBox = strip(nikLbl, 0.16, 0.27);
+                const nikBox = [
+                    Math.round(full.width * 0.22),
+                    Math.round(full.height * 0.16),
+                    Math.round(full.width * 0.65),
+                    Math.round(full.height * 0.11)
+                ];
                 const nikRes = await worker.recognize(cropAndClean(full, ...nikBox));
                 const nik = fixDigits(nikRes.data.text);
 
-                // PASS 2b: Nama (hanya huruf)
                 await worker.setParameters({
                     tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz .,'-",
                     tessedit_pageseg_mode: '7'
                 });
-                const namaBox = strip(namaLbl, 0.28, 0.38);
+                const namaBox = [
+                    Math.round(full.width * 0.24),
+                    Math.round(full.height * 0.27),
+                    Math.round(full.width * 0.55),
+                    Math.round(full.height * 0.10)
+                ];
                 const namaRes = await worker.recognize(cropAndClean(full, ...namaBox));
                 const nama = namaRes.data.text
                     .replace(/[^a-zA-Z .,'-]/g, '')
@@ -689,7 +712,6 @@
                     .trim()
                     .toUpperCase();
 
-                // Isi form
                 const okNik = /^\d{16}$/.test(nik);
                 if (okNik) document.getElementById('add-nik').value = nik;
                 if (nama.length >= 3) document.getElementById('add-name').value = nama;
@@ -701,9 +723,8 @@
                 console.error('OCR Error:', err);
                 toast('Gagal memproses gambar KTP, isi manual', 'warn');
             } finally {
-                if (worker) await worker.terminate();
                 status.classList.add('hidden');
-                e.target.value = ''; // agar foto yang sama bisa di-scan ulang
+                e.target.value = '';
             }
         }
 
@@ -865,76 +886,91 @@
             }
         }
 
-        // --- RENDER ID CARD DENGAN NAMA OTOMATIS TURUN BARIS & QR 270x270 PX ---
-        function generateCardCanvasElement(m) {
+        function waitImageReady(imgEl, timeoutMs = 1500) {
             return new Promise(resolve => {
-                const hiddenArea = document.getElementById('export-card-hidden-area');
-                const qrUrl = PUBLIC_URL + "?no_anggota=" + encodeURIComponent(m.no_anggota);
-                const upperMemberName = toUpperName(m.name);
-
-                hiddenArea.innerHTML = `
-                    <div id="temp-card" style="width:1012px; height:638px; background-image: url('./card-template.png'); background-size: cover; background-position: center; font-family:'Plus Jakarta Sans', sans-serif; position:relative; overflow:hidden; box-sizing:border-box;">
-                        
-                        <!-- Kolom Label Kiri -->
-                        <div style="position:absolute; top:200px; left:52px; display:flex; flex-direction:column; gap:18px; width:210px;">
-                            <div style="min-height:42px; display:flex; align-items:flex-start; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">Nama Anggota</span></div>
-                            <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Jabatan</span></div>
-                            <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Nomor Anggota</span></div>
-                            <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Wilayah</span></div>
-                        </div>
-
-                        <!-- Kolom Titik Dua (:) -->
-                        <div style="position:absolute; top:200px; left:272px; display:flex; flex-direction:column; gap:18px; width:25px; text-align:center;">
-                            <div style="min-height:42px; display:flex; align-items:flex-start; justify-content:center; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">:</span></div>
-                            <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
-                            <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
-                            <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
-                        </div>
-
-                        <!-- Kolom Nilai / Data Anggota (Otomatis turun baris jika mendekati area QR) -->
-                        <div style="position:absolute; top:200px; left:305px; width:345px; max-width:345px; display:flex; flex-direction:column; gap:14px; box-sizing:border-box;">
-                            <div style="min-height:46px; display:flex; align-items:flex-start;">
-                                <strong style="font-size:24px; color:#111827; font-weight:800; line-height:1.22; white-space:normal; word-break:break-word; overflow-wrap:anywhere;">${esc(upperMemberName)}</strong>
-                            </div>
-                            <div style="height:42px; display:flex; align-items:center;">
-                                <span style="font-size:22px; font-weight:700; color:#111827; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.role)}</span>
-                            </div>
-                            <div style="height:44px; display:flex; align-items:center;">
-                                <span style="font-family:monospace; font-size:23px; color:#FDE68A; background:#1E5E3A; padding:5px 22px; border-radius:8px; font-weight:bold; letter-spacing:1px; border:2px solid #D4AF37; line-height:1.2; display:inline-block;">${esc(m.no_anggota)}</span>
-                            </div>
-                            <div style="height:42px; display:flex; align-items:center;">
-                                <strong style="font-size:22px; color:#111827; font-weight:700; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.loper || '-')}</strong>
-                            </div>
-                        </div>
-
-                        <!-- Penempatan QR Code (Ukuran presisi 270x270 px di dalam kotak putih templat) -->
-                        <div style="position:absolute; top:184px; right:82px; width:270px; height:270px; background:#ffffff; display:flex; align-items:center; justify-content:center;">
-                            <img src="https://api.qrserver.com/v1/create-qr-code/?size=270x270&data=${encodeURIComponent(qrUrl)}" style="width:270px; height:270px; display:block;" />
-                        </div>
-
-                    </div>
-                `;
-
-                setTimeout(() => {
-                    html2canvas(document.getElementById('temp-card'), { scale: 1, useCORS: true }).then(canvas => {
-                        hiddenArea.innerHTML = '';
-                        resolve(canvas);
-                    });
-                }, 400);
+                if (!imgEl) return resolve();
+                if (imgEl.complete && imgEl.naturalWidth > 0) return resolve();
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const timer = setTimeout(finish, timeoutMs);
+                imgEl.onload = finish;
+                imgEl.onerror = finish;
             });
         }
 
-        function downloadSingleECard(id) {
+        async function generateCardCanvasElement(m, preloadedBgSrc = null) {
+            const bgSrc = preloadedBgSrc || await getCardTemplateSrc();
+            const hiddenArea = document.getElementById('export-card-hidden-area');
+            const qrUrl = PUBLIC_URL + "?no_anggota=" + encodeURIComponent(m.no_anggota);
+            const upperMemberName = toUpperName(m.name);
+
+            hiddenArea.innerHTML = `
+                <div id="temp-card" style="width:1012px; height:638px; background-image: url('${bgSrc}'); background-size: cover; background-position: center; font-family:'Plus Jakarta Sans', sans-serif; position:relative; overflow:hidden; box-sizing:border-box;">
+                    
+                    <!-- Kolom Label Kiri -->
+                    <div style="position:absolute; top:200px; left:52px; display:flex; flex-direction:column; gap:18px; width:210px;">
+                        <div style="min-height:42px; display:flex; align-items:flex-start; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">Nama Anggota</span></div>
+                        <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Jabatan</span></div>
+                        <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Nomor Anggota</span></div>
+                        <div style="height:42px; display:flex; align-items:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">Wilayah</span></div>
+                    </div>
+
+                    <!-- Kolom Titik Dua (:) -->
+                    <div style="position:absolute; top:200px; left:272px; display:flex; flex-direction:column; gap:18px; width:25px; text-align:center;">
+                        <div style="min-height:42px; display:flex; align-items:flex-start; justify-content:center; padding-top:6px;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.25;">:</span></div>
+                        <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
+                        <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
+                        <div style="height:42px; display:flex; align-items:center; justify-content:center;"><span style="font-size:22px; font-weight:700; color:#1E5E3A; line-height:1.2;">:</span></div>
+                    </div>
+
+                    <!-- Kolom Nilai / Data Anggota -->
+                    <div style="position:absolute; top:200px; left:305px; width:345px; max-width:345px; display:flex; flex-direction:column; gap:14px; box-sizing:border-box;">
+                        <div style="min-height:46px; display:flex; align-items:flex-start;">
+                            <strong style="font-size:24px; color:#111827; font-weight:800; line-height:1.22; white-space:normal; word-break:break-word; overflow-wrap:anywhere;">${esc(upperMemberName)}</strong>
+                        </div>
+                        <div style="height:42px; display:flex; align-items:center;">
+                            <span style="font-size:22px; font-weight:700; color:#111827; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.role)}</span>
+                        </div>
+                        <div style="height:44px; display:flex; align-items:center;">
+                            <span style="font-family:monospace; font-size:23px; color:#FDE68A; background:#1E5E3A; padding:5px 22px; border-radius:8px; font-weight:bold; letter-spacing:1px; border:2px solid #D4AF37; line-height:1.2; display:inline-block;">${esc(m.no_anggota)}</span>
+                        </div>
+                        <div style="height:42px; display:flex; align-items:center;">
+                            <strong style="font-size:22px; color:#111827; font-weight:700; line-height:1.2; white-space:normal; word-break:break-word;">${esc(m.loper || '-')}</strong>
+                        </div>
+                    </div>
+
+                    <!-- Penempatan QR Code -->
+                    <div style="position:absolute; top:184px; right:82px; width:270px; height:270px; background:#ffffff; display:flex; align-items:center; justify-content:center;">
+                        <img id="temp-qr-img" src="https://api.qrserver.com/v1/create-qr-code/?size=270x270&data=${encodeURIComponent(qrUrl)}" style="width:270px; height:270px; display:block;" />
+                    </div>
+
+                </div>
+            `;
+
+            const qrImg = document.getElementById('temp-qr-img');
+            await waitImageReady(qrImg, 1500);
+            await new Promise(r => setTimeout(r, 60));
+
+            const canvas = await html2canvas(document.getElementById('temp-card'), { scale: 1, useCORS: true, logging: false });
+            hiddenArea.innerHTML = '';
+            return canvas;
+        }
+
+        async function downloadSingleECard(id) {
             const m = dbMembers.find(x => x.id === id);
             if (!m) return;
             toast('Mengunduh ID Card CR80...');
-            generateCardCanvasElement(m).then(canvas => {
-                const link = document.createElement('a');
-                link.download = `IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`;
-                link.href = canvas.toDataURL('image/png');
-                link.click();
-                toast('Selesai diunduh!');
-            });
+            const canvas = await generateCardCanvasElement(m);
+            const link = document.createElement('a');
+            link.download = `IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`;
+            link.href = canvas.toDataURL('image/png');
+            link.click();
+            toast('Selesai diunduh!');
         }
 
         function downloadSelectedSingleECard() {
@@ -945,26 +981,29 @@
 
         async function downloadAllECardsZip() {
             if (!dbMembers.length) { toast('Belum ada data anggota!', 'warn'); return; }
-            toast('Menyiapkan berkas ZIP massal CR80...');
+            toast(`Memproses ${dbMembers.length} ID Card CR80...`);
 
+            const bgSrc = await getCardTemplateSrc();
             const zip = new JSZip();
             const folder = zip.folder("ID_Cards_CR80_RMS");
 
             for (let i = 0; i < dbMembers.length; i++) {
                 const m = dbMembers[i];
-                const canvas = await generateCardCanvasElement(m);
+                if (i > 0 && i % 5 === 0) {
+                    toast(`Memproses kartu ${i + 1} dari ${dbMembers.length}...`);
+                }
+                const canvas = await generateCardCanvasElement(m, bgSrc);
                 const dataUrl = canvas.toDataURL("image/png");
                 const base64Data = dataUrl.replace(/^data:image\/(png|jpg);base64,/, "");
                 folder.file(`IDCard_CR80_${toUpperName(m.name).replace(/\s+/g,'_')}.png`, base64Data, { base64: true });
             }
 
-            zip.generateAsync({ type: "blob" }).then(content => {
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(content);
-                a.download = `ID_Cards_CR80_RMS_Massal.zip`;
-                a.click();
-                toast('ZIP Massal CR80 berhasil diunduh!');
-            });
+            const content = await zip.generateAsync({ type: "blob", compression: "STORE" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(content);
+            a.download = `ID_Cards_CR80_RMS_Massal.zip`;
+            a.click();
+            toast('ZIP Massal CR80 berhasil diunduh!');
         }
 
         function renderApp() {
