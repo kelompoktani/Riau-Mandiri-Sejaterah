@@ -427,6 +427,12 @@
         const fmtRp = n => 'Rp ' + (Number(n) || 0).toLocaleString('id-ID');
         const safeLink = u => /^https:\/\//i.test(u) ? u : '#';
 
+        function getSortedMembers() {
+            return [...dbMembers].sort((a, b) =>
+                toUpperName(a.name).localeCompare(toUpperName(b.name), 'id', { sensitivity: 'base' })
+            );
+        }
+
         function toast(msg, type = 'success') {
             const c = document.getElementById('toast-container');
             if (!c) return;
@@ -980,17 +986,18 @@
         }
 
         async function downloadAllECardsZip() {
-            if (!dbMembers.length) { toast('Belum ada data anggota!', 'warn'); return; }
-            toast(`Memproses ${dbMembers.length} ID Card CR80...`);
+            const sortedMembers = getSortedMembers();
+            if (!sortedMembers.length) { toast('Belum ada data anggota!', 'warn'); return; }
+            toast(`Memproses ${sortedMembers.length} ID Card CR80...`);
 
             const bgSrc = await getCardTemplateSrc();
             const zip = new JSZip();
             const folder = zip.folder("ID_Cards_CR80_RMS");
 
-            for (let i = 0; i < dbMembers.length; i++) {
-                const m = dbMembers[i];
-                if (i === 0 || (i + 1) % 5 === 0 || i === dbMembers.length - 1) {
-                    toast(`Memproses kartu ${i + 1} dari ${dbMembers.length}...`);
+            for (let i = 0; i < sortedMembers.length; i++) {
+                const m = sortedMembers[i];
+                if (i === 0 || (i + 1) % 5 === 0 || i === sortedMembers.length - 1) {
+                    toast(`Memproses kartu ${i + 1} dari ${sortedMembers.length}...`);
                 }
 
                 const canvas = await generateCardCanvasElement(m, bgSrc);
@@ -1059,14 +1066,14 @@
             const select = document.getElementById('select-single-member-ecard');
             if (!select) return;
             select.innerHTML = '<option value="">-- Pilih Anggota --</option>' + 
-                dbMembers.map(m => `<option value="${m.id}">${esc(toUpperName(m.name))} (${esc(m.no_anggota)})</option>`).join('');
+                getSortedMembers().map(m => `<option value="${m.id}">${esc(toUpperName(m.name))} (${esc(m.no_anggota)})</option>`).join('');
         }
 
         function renderMembersList() {
             const c = document.getElementById('members-list-container');
             const keyword = document.getElementById('search-member-input')?.value.toLowerCase() || '';
             
-            const filtered = dbMembers.filter(m => 
+            const filtered = getSortedMembers().filter(m => 
                 m.name.toLowerCase().includes(keyword) || 
                 m.no_anggota.toLowerCase().includes(keyword) ||
                 (m.role && m.role.toLowerCase().includes(keyword))
@@ -1163,11 +1170,12 @@
         function exportMemberReport() {
             const { jsPDF } = window.jspdf;
             const doc = new jsPDF();
+            const sortedMembers = getSortedMembers();
             doc.text("Laporan Anggota Kelompok Tani RMS", 14, 15);
             doc.autoTable({
                 startY: 20,
                 head: [['#', 'No. Anggota', 'Nama Anggota', 'Jabatan', 'Wilayah']],
-                body: dbMembers.map((m, i) => [i + 1, m.no_anggota, toUpperName(m.name), m.role, m.loper])
+                body: sortedMembers.map((m, i) => [i + 1, m.no_anggota, toUpperName(m.name), m.role, m.loper])
             });
             doc.save('Laporan_Anggota_RMS.pdf');
         }
